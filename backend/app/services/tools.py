@@ -41,8 +41,8 @@ async def get_metrics(
     Uses Supabase if credentials provided, otherwise falls back to SQLAlchemy.
 
     Returns:
-        Dict with keys: mrr, arr, burn_rate, cash_balance, runway_months,
-        gross_margin_pct, net_margin_pct, total_revenue, total_expenses
+        Supabase metrics include monthly_expenses and gross_burn. The SQLAlchemy
+        fallback exposes the same monthly expense amount as burn_rate.
     """
 
     # If Supabase credentials provided, use the new metrics engine
@@ -96,12 +96,11 @@ async def get_metrics(
     gross_margin_pct = ((revenue - cogs) / revenue * 100) if revenue > 0 else 0
     net_margin_pct = ((revenue - expenses) / revenue * 100) if revenue > 0 else 0
 
-    # Calculate runway
+    # Keep burn_rate as gross expenses, but only net burn draws down cash.
+    net_burn = burn_rate - mrr
     runway_months = None
-    if burn_rate > 0 and cash_balance > 0:
-        runway_months = round(cash_balance / burn_rate, 1)
-    elif burn_rate == 0 and cash_balance > 0:
-        runway_months = float("inf")
+    if cash_balance > 0:
+        runway_months = round(cash_balance / net_burn, 1) if net_burn > 0 else float("inf")
 
     arr = mrr * 12 if mrr > 0 else 0
 
@@ -141,7 +140,7 @@ async def run_scenario(
         Dict with scenario results and comparisons
     """
     current_mrr = current_metrics.get("mrr", 0)
-    current_burn = current_metrics.get("burn_rate", 0)
+    current_burn = current_metrics.get("monthly_expenses", current_metrics.get("burn_rate", 0))
     current_cash = current_metrics.get("cash_balance", 0)
     months = adjustments.get("months", 12)
 
@@ -163,8 +162,8 @@ async def run_scenario(
     net_monthly = scenario_mrr - scenario_burn
     projected_cash = current_cash + (net_monthly * months)
     projected_runway = None
-    if scenario_burn > 0:
-        projected_runway = round(projected_cash / scenario_burn, 1)
+    if net_monthly < 0:
+        projected_runway = round(max(projected_cash, 0) / -net_monthly, 1)
 
     return {
         "scenario_description": description,

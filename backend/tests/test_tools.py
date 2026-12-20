@@ -3,15 +3,56 @@ Unit tests for tool handlers service.
 Tests scenario execution, metrics retrieval, and report generation.
 """
 
+from datetime import date, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
-from datetime import datetime
 from app.services.tools import (
+    get_metrics,
     run_scenario,
 )
 
 
 class TestRunScenario:
     """Test suite for what-if scenario execution."""
+
+    @pytest.mark.asyncio
+    async def test_hire_includes_existing_supabase_expenses(self):
+        today = date.today()
+        previous = today.replace(day=1) - timedelta(days=1)
+        transactions = [
+            {"date": previous, "type": "credit", "amount": 660_000},
+            {"date": today, "type": "credit", "amount": 40_000},
+            {"date": today, "type": "debit", "amount": 100_000},
+        ]
+        with patch("app.services.metrics.fetch_from_supabase", return_value=transactions):
+            metrics = await get_metrics(None, "user", "https://example.com", "test-key")
+
+        result = await run_scenario(metrics, "Hire", {"expense_amount": 10_000, "months": 12})
+
+        assert result["projected_burn"] == 110_000
+        assert result["projected_net_monthly"] == -70_000
+        assert result["projected_cash_balance"] == -240_000
+        assert result["projected_runway_months"] == 0
+
+    @pytest.mark.asyncio
+    async def test_sql_runway_uses_net_burn_before_and_after_hire(self):
+        rows = MagicMock()
+        rows.scalars.return_value.all.return_value = [
+            SimpleNamespace(date="2025-01-01", type="credit", amount=620_000),
+            SimpleNamespace(date="2025-02-01", type="credit", amount=80_000),
+            SimpleNamespace(date="2025-02-01", type="debit", amount=100_000),
+        ]
+        db = AsyncMock()
+        db.execute.return_value = rows
+        metrics = await get_metrics(db, "user")
+        assert metrics["burn_rate"] == 100_000
+        assert metrics["runway_months"] == 30
+
+        result = await run_scenario(metrics, "Hire", {"expense_amount": 10_000, "months": 12})
+        assert result["projected_cash_balance"] == 240_000
+        assert result["projected_runway_months"] == 8
 
     @pytest.mark.asyncio
     async def test_scenario_revenue_increase_percentage(self):
@@ -137,19 +178,20 @@ class TestRunScenario:
         )
 
         # Projected cash: 100000 + (5000 - 8000) * 12 = 100000 - 36000 = 64000
-        # Runway: 64000 / 8000 = 8 months
+        # Net burn is 3,000 per month after revenue.
         expected_cash = 100000 + ((5000 - 8000) * 12)
-        expected_runway = round(expected_cash / 8000, 1)
+        expected_runway = round(expected_cash / 3000, 1)
 
         assert result["projected_cash_balance"] == pytest.approx(expected_cash)
         assert result["projected_runway_months"] == pytest.approx(expected_runway)
 
     @pytest.mark.asyncio
-    async def test_scenario_runway_zero_burn(self):
-        """Test runway when burn_rate is zero."""
+    @pytest.mark.parametrize("expenses", [0, 8000, 10000])
+    async def test_scenario_runway_zero_burn(self, expenses):
+        """No finite runway when revenue covers expenses."""
         current_metrics = {
             "mrr": 10000.0,
-            "burn_rate": 0.0,
+            "burn_rate": expenses,
             "cash_balance": 100000.0,
         }
         result = await run_scenario(
@@ -160,7 +202,6 @@ class TestRunScenario:
             }
         )
 
-        # No change to runway since burn is 0
         assert result["projected_runway_months"] is None or result["projected_runway_months"] == float("inf")
 
     @pytest.mark.asyncio
